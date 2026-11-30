@@ -1,0 +1,69 @@
+# 이 파일은 소유자의 지시에 따라 AI 에이전트가 작성했습니다.
+# 테스트 서버와 테스트 명령을 하나의 파드에서 함께 실행하는 Job 템플릿입니다.
+# 테스트가 끝나거나 최대 실행 시간(30분)이 지나면 파드가 종료되고,
+# 종료 후 5분(300초)이 지나면 Job과 파드가 자동으로 삭제됩니다.
+#
+# 필요한 환경변수 (envsubst 치환):
+#   TRACK      : 실행할 트랙(네임스페이스) 이름 (예: career)
+#   JOB_NAME   : Job 이름 (예: career-test-20261130)
+#   IMAGE      : 테스트 서버와 테스트를 실행할 컨테이너 이미지
+#   SERVER_CMD : 백그라운드로 띄울 테스트 서버 명령
+#   TEST_CMD   : 서버가 뜬 뒤 실행할 테스트 명령
+#
+# 참고: 서버 이미지와 테스트 실행 이미지를 분리해야 한다면
+# Kubernetes 1.29+의 네이티브 사이드카(initContainers + restartPolicy: Always)로
+# 바꾸는 것도 고려할 수 있습니다.
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${JOB_NAME}
+  namespace: ${TRACK}
+  labels:
+    track: ${TRACK}
+    app: test-server-job
+spec:
+  # Job이 완료되거나 실패한 뒤 300초(5분)가 지나면 자동 정리합니다.
+  ttlSecondsAfterFinished: 300
+  # 어떤 이유로든 1800초(30분)를 넘기면 강제 종료해 좀비 서버를 막습니다.
+  activeDeadlineSeconds: 1800
+  # 실패 시 자동 재시도를 하지 않아 불필요한 코어 소모를 막습니다.
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        track: ${TRACK}
+        app: test-server-job
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: test-runner
+          image: ${IMAGE}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              # 테스트 종료 시 백그라운드 서버 프로세스를 함께 정리합니다.
+              cleanup() {
+                if [ -n "${SERVER_PID:-}" ]; then
+                  kill "$SERVER_PID" 2>/dev/null || true
+                  wait "$SERVER_PID" 2>/dev/null || true
+                fi
+              }
+              trap cleanup EXIT INT TERM
+
+              # 테스트 서버를 백그라운드로 시작합니다.
+              sh -c "${SERVER_CMD}" &
+              SERVER_PID=$!
+
+              # 서버가 올라올 시간을 짧게 기다린 뒤 테스트 명령을 실행합니다.
+              sleep 3
+              sh -c "${TEST_CMD}"
+          # LimitRange 범위 안에서 CPU와 메모리 요청/상한을 명시합니다.
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
